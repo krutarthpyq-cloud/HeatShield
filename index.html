@@ -1,0 +1,99 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HeatShield</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/geotiff@2.1.3/dist-browser/geotiff.js"></script>
+<style>body{margin:0;font:15px/1.4 system-ui,sans-serif;background:#eef4f3;color:#14282e}header{background:#14282e;color:#fff;padding:8px 12px}#map{height:52vh}
+nav{display:flex;position:sticky;top:0;z-index:999;background:#fff;overflow-x:auto}nav button{flex:1;border:0;border-bottom:3px solid transparent;background:none;padding:11px 8px}nav .on{border-color:#087f8c;font-weight:700}
+#panel{padding:10px 12px}button,select,input{font:inherit;margin:3px 0}#panel button{padding:8px 10px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid #c5d5d3;padding:4px;text-align:left}.s{overflow-x:auto}</style></head>
+<body><header><b>HeatShield</b> <span id="msg"></span></header><div id="map"></div><nav id="nav"></nav><div id="panel"></div>
+<script>
+const TABS=['Area','Heat','Route','Cooling','Gaps','Research'],KEY='heatshield';
+let S={lat:22.311,lon:73.181,r:600,shade:{},field:{},sat:{},points:[],ways:null,demo:false,w:{L:40,S:30,V:20,B:10},alpha:.5,delta:.1};
+try{Object.assign(S,JSON.parse(localStorage.getItem(KEY)))}catch(e){}
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){say('Phone storage full: export a backup')}};
+const $=id=>document.getElementById(id),say=t=>$('msg').textContent=t;
+let tab=0,N={},E=[],adj={},ends=[],mode='shade',layer='H',cands=[];
+const map=L.map('map').setView([S.lat,S.lon],16);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap contributors'}).addTo(map);
+const over=L.layerGroup().addTo(map);
+const metres=(a,b)=>111320*Math.hypot(a[0]-b[0],(a[1]-b[1])*Math.cos(a[0]*Math.PI/180));
+const overpass=async q=>{const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:'[out:json][timeout:60];'+q})});if(!r.ok)throw Error('Map server busy, try again');return (await r.json()).elements};
+async function load(){say('Loading real streets…');try{const c=map.getCenter();const els=await overpass(`way(around:${S.r},${c.lat},${c.lng})[highway][highway!~"motorway|trunk|construction|proposed"][foot!=no][access!~"private|no"];out body;>;out skel qt;`);
+ S.lat=c.lat;S.lon=c.lng;S.ways=els;save();build();draw();say(E.length+' segments')}catch(e){say(e.message)}}
+function build(){N={};E=[];adj={};if(!S.ways)return;const use={},ways=S.ways.filter(x=>x.type==='way');
+ S.ways.forEach(x=>{if(x.type==='node')N[x.id]=[x.lat,x.lon]});
+ ways.forEach(w=>w.nodes.forEach((n,i)=>use[n]=(use[n]||0)+(i===0||i===w.nodes.length-1?2:1)));
+ const seen={};ways.forEach(w=>{let part=[w.nodes[0]];w.nodes.slice(1).forEach(n=>{part.push(n);if(use[n]>1){const a=part[0],b=n,id=Math.min(a,b)+'-'+Math.max(a,b),pts=part.map(k=>N[k]);
+  const len=pts.slice(1).reduce((s,p,i)=>s+metres(pts[i],p),0);if(a!==b&&len>0&&!seen[id]){seen[id]=1;E.push({id,a,b,pts,len,name:w.tags?.name||'Unnamed'})}part=[n]}})});
+ const link=()=>{adj={};E.forEach(e=>{(adj[e.a]??=[]).push({e,to:e.b});(adj[e.b]??=[]).push({e,to:e.a})})};link();
+ let big=new Set(),done=new Set();Object.keys(adj).map(Number).forEach(n=>{if(done.has(n))return;const g=new Set([n]);g.forEach(u=>adj[u].forEach(x=>g.add(x.to)));g.forEach(u=>done.add(u));if(g.size>big.size)big=g});
+ E=E.filter(e=>big.has(e.a));link();score(S.w)}
+const hash=(s,k)=>{let h=k*2654435761>>>0;for(const c of s)h=Math.imul(h^c.charCodeAt(0),16777619)>>>0;return (h%1000)/1000};
+function score(w){const raw=E.map(e=>S.demo?{lst:32+14*hash(e.id,1),ndvi:.6*hash(e.id,2),built:hash(e.id,3),sh:hash(e.id,4)}:{...S.sat[e.id],sh:S.shade[e.id]});
+ const lim={};['lst','ndvi','built'].forEach(k=>{const v=raw.map(r=>r[k]).filter(Number.isFinite);lim[k]=[Math.min(...v),Math.max(...v)]});
+ const norm=(x,k)=>!Number.isFinite(x)?null:lim[k][1]-lim[k][0]<1e-9?50:100*(x-lim[k][0])/(lim[k][1]-lim[k][0]);
+ const tot=Object.values(w).reduce((a,b)=>a+b,0)||1;
+ E.forEach((e,i)=>{const r=raw[i],v=norm(r.ndvi,'ndvi');e.x={L:norm(r.lst,'lst'),S:Number.isFinite(r.sh)?100*r.sh:null,V:v===null?null:100-v,B:norm(r.built,'built')};
+  let c=0,t=0;for(const k in w)if(e.x[k]!==null){c+=w[k]/tot;t+=e.x[k]*w[k]/tot}e.cov=c;e.H=c>=.7-1e-9?t/c:null})}
+function search(o,d,cost,cap=Infinity){const q=[],best={};
+ const push=x=>{q.push(x);let i=q.length-1;while(i){const p=i-1>>1;if(q[p].c<=q[i].c)break;[q[p],q[i]]=[q[i],q[p]];i=p}};
+ const pop=()=>{const top=q[0],last=q.pop();if(q.length){q[0]=last;let i=0;for(;;){let m=i;for(const j of[2*i+1,2*i+2])if(q[j]&&q[j].c<q[m].c)m=j;if(m===i)break;[q[m],q[i]]=[q[i],q[m]];i=m}}return top};
+ push({c:0,t:0,n:o,p:null});while(q.length){const s=pop();if(s.t>=(best[s.n]??Infinity))continue;best[s.n]=s.t;
+  if(s.n===d){const out=[];for(let p=s.p;p;p=p[1])out.push(p[0]);return out.reverse()}
+  for(const{e,to}of adj[s.n]||[]){const t=s.t+e.len/1.3;if(t+(cap<Infinity?cap.rem[to]/1.3:0)<=(cap.max??Infinity))push({c:s.c+cost(e,e.len/1.3),t,n:to,p:[e,s.p]})}}return[]}
+function dist(from){const d={[from]:0},q=[from],inq=new Set(q);for(let i=0;i<q.length;i++){const u=q[i];inq.delete(u);for(const{e,to}of adj[u]||[])if(d[u]+e.len<(d[to]??Infinity)){d[to]=d[u]+e.len;if(!inq.has(to)){q.push(to);inq.add(to)}}}return d}
+function sum(p){let len=0,k=0,kt=0,cv=0;p.forEach(e=>{const t=e.len/1.3;len+=e.len;if(e.H!==null){k+=e.H*t;kt+=t;cv+=e.cov*t}});const T=len/1.3,cov=cv/T;return{p,len,T,cov,E:kt&&cov>=.8-1e-9?k/kt*T:null}}
+function plan(o,d){const ex=(e,t)=>(e.H??100)*t,f=search(o,d,(e,t)=>t),T=sum(f).T,X=f.reduce((s,e)=>s+ex(e,e.len/1.3),0)||1;
+ return{Fastest:sum(f),Lower:sum(search(o,d,ex)),Balanced:sum(search(o,d,(e,t)=>S.alpha*t/T+(1-S.alpha)*ex(e,t)/X,{max:(1+S.delta)*T+1e-6,rem:dist(d)}))}}
+const near=ll=>{let id=null,m=Infinity;for(const n in adj){const d=metres(ll,N[n]);if(d<m){m=d;id=+n}}return{id,m}};
+const col=v=>v===null?'#777':v<33?'#087f8c':v<66?'#e69f00':'#c8362d';
+const tbl=(h,r)=>`<div class="s"><table><tr>${h.map(x=>`<th>${x}</th>`).join('')}</tr>${r.map(y=>`<tr>${y.map(x=>`<td>${x}</td>`).join('')}</tr>`).join('')}</table></div>`;
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const line=(e,color,weight=5,op=.85)=>L.polyline(e.pts,{color,weight,opacity:op}).addTo(over);
+function gaps(){const D=S.points.filter(p=>p.ok).map(p=>({n:near([p.lat,p.lon])})).filter(x=>x.n.m<=100).map(x=>({d:dist(x.n.id),off:x.n.m}));if(!D.length)return[];
+ return E.filter(e=>e.H!==null).map(e=>{const f=D.map(x=>Math.min(x.d[e.a],x.d[e.b])+x.off+e.len/2),m=Math.min(...f),n=f.filter(v=>v<=300).length;return{e,m,n,g:.5*e.H+35*Math.min(m/300,1)+15/(1+n)}}).sort((a,b)=>b.g-a.g).slice(0,10)}
+const q=(a,p)=>{const s=[...a].sort((x,y)=>x-y),i=(s.length-1)*p;return s[~~i]+(s[Math.ceil(i)]-s[~~i])*(i%1)};
+function download(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text]));a.download=name;a.click()}
+function bench(){const ids=Object.keys(adj).map(Number).sort((a,b)=>a-b),pairs=[];let seed=2027;const rnd=()=>(seed=seed*48271%2147483647)/2147483647;
+ for(let k=0;k<3000&&pairs.length<30;k++){const o=ids[~~(rnd()*ids.length)],d=ids[~~(rnd()*ids.length)];if(dist(o)[d]>=300)pairs.push([o,d])}
+ if(!pairs.length)return say('Area too small for 300 m trips');
+ const run=()=>pairs.map(p=>plan(...p)),key=r=>[r.Lower,r.Balanced].map(x=>x.p.map(e=>e.id)).join('|'),res=run();score({L:25,S:25,V:25,B:25});const alt=run().map(key);score(S.w);
+ const rows=['Lower','Balanced'].map(n=>{const ok=res.filter(r=>r[n].E!==null&&r.Fastest.E),f=a=>a.length?`${q(a,.5).toFixed(1)} (${q(a,.25).toFixed(1)} to ${q(a,.75).toFixed(1)})`:'No data';return[n,f(ok.map(r=>100*(1-r[n].E/r.Fastest.E))),f(ok.map(r=>100*(r[n].T/r.Fastest.T-1))),pairs.length-ok.length]});
+ $('out').innerHTML=(S.demo?'<b>SIMULATED data.</b>':'')+tbl(['Route','Exposure reduction %, median (IQR)','Extra time %','Not compared'],rows)+`<p>${res.filter((r,i)=>key(r)!==alt[i]).length} of ${pairs.length} pairs change with equal weights.</p><button id="csv">Download CSV</button>`;
+ $('csv').onclick=()=>download('benchmark.csv',['pair,origin,destination,route,time_s,exposure,coverage,simulated',...res.flatMap((r,i)=>Object.entries(r).map(([n,x])=>[i,...pairs[i],n,x.T.toFixed(0),x.E?.toFixed(0)??'incomplete',x.cov.toFixed(2),S.demo]))].join('\n'))}
+function tapSeg(e){if(mode==='shade'){const v=prompt('Exposed share of this segment, 0 to 100 (%)');if(v===null||v.trim()===''||!(v>=0&&v<=100))return;S.shade[e.id]=v/100;delete S.field[e.id]}
+ else{const v=(prompt('Observed shade: high, medium or low')||'').trim().toLowerCase();if(!['high','medium','low'].includes(v))return;S.field[e.id]=v;delete S.shade[e.id]}save();score(S.w);draw()}
+function draw(){over.clearLayers();$('nav').innerHTML=TABS.map((t,i)=>`<button data-t="${i}" class="${i===tab?'on':''}">${t}</button>`).join('');const P=$('panel');let h=S.demo?'<p><b>SIMULATED heat values. Do not report them.</b></p>':'';
+ const G=tab===4?gaps():[];
+ E.forEach(e=>{if(tab===1)line(e,col(layer==='cov'?100*(1-e.cov):layer==='H'?e.H:e.x[layer]));else if(tab===0){const l=line(e,S.shade[e.id]!==undefined?'#087f8c':S.field[e.id]?'#7b4fc9':'#666',7,.6);l.on('click',()=>tapSeg(e))}else if(tab===4)line(e,G.some(g=>g.e===e)?'#c8362d':'#999',G.some(g=>g.e===e)?7:2);else line(e,'#999',2)});
+ if(tab===3||tab===4)S.points.forEach((p,i)=>L.circleMarker([p.lat,p.lon],{radius:9,color:'#0057d9',fillOpacity:.8}).addTo(over).bindPopup(`${esc(p.name)}<br>${esc(p.fac)}<br>${esc(p.hours)}<br>Verified ${p.date}, field visit`));
+ if(tab===0)h+=`<p>Move the map to your pilot area, then load.</p>Radius <select id="rad">${[300,600,900].map(r=>`<option ${r===S.r?'selected':''}>${r}</option>`)}</select> m <button id="load">Load streets here</button>
+  <p>Tap a street to record: <select id="mode"><option value="shade">Shade (model input)</option><option value="field" ${mode==='field'?'selected':''}>Field check (validation only)</option></select></p>
+  <p>Satellite files (lst, ndvi, builtup .tif)<input type="file" id="tif" multiple></p><label><input type="checkbox" id="demo" ${S.demo?'checked':''}> Simulated data (demo)</label><p>Relative proxy only, not air temperature or health advice.</p>`;
+ if(tab===1)h+=`<select id="layer">${Object.entries({H:'Proxy score',L:'Relative surface-heat context',V:'Vegetation deficit',cov:'Data coverage'}).map(([k,v])=>`<option value="${k}" ${k===layer?'selected':''}>${v}</option>`)}</select><p>Teal low, amber medium, red high, grey no data. For coverage, teal is more complete.</p>`;
+ if(tab===2){h+=`<p>Tap start, then destination.</p><button id="gps">Start at my location</button> <button id="reset">Reset</button><br>Time weight <input type="range" id="alpha" min="0" max="1" step=".1" value="${S.alpha}"> ${S.alpha}<br>Detour cap <input type="range" id="delta" min="0" max=".4" step=".05" value="${S.delta}"> ${Math.round(S.delta*100)}%`;
+  ends.forEach(p=>L.marker(p).addTo(over));if(ends.length===2){const a=near(ends[0]),b=near(ends[1]);if(a.m>100||b.m>100||a.id===b.id)h+='<p>Choose two different points within 100 m of a street.</p>';else{const R=plan(a.id,b.id),c={Fastest:['#000',10],Lower:['#0066ff',6],Balanced:['#c026d3',3]};
+   for(const n in R)R[n].p.forEach(e=>line(e,...c[n],1));h+='<p>Black fastest, blue lower estimated exposure proxy, pink balanced.</p>'+tbl(['Route','m','min','Exposure','Detour','Coverage'],Object.entries(R).map(([n,r])=>[n,r.len.toFixed(0),(r.T/60).toFixed(1),r.E===null?'Incomplete Data':(r.E/60).toFixed(0),(100*(r.T/R.Fastest.T-1)).toFixed(0)+'%',(100*r.cov).toFixed(0)+'%']))}}}
+ if(tab===3){cands.forEach(p=>L.circleMarker(p,{radius:7,color:'#777'}).addTo(over));h+=`<p>Visit a place, then tap it on the map to add it. Only add public places you have checked.</p><button id="find">Show mapped places (unverified)</button>`+tbl(['Name','Facilities','Opening','Last verified',''],S.points.map((p,i)=>[esc(p.name),esc(p.fac),esc(p.hours),p.date,`<button data-del="${i}">Delete</button>`]))}
+ if(tab===4)h+=G.length?'<p>Candidate cooling gaps: 50% proxy, 35% walking distance, 15% few refuges within 300 m.</p>'+tbl(['Street','Rank score','Proxy','Refuge m','Nearby','Coverage'],G.map(g=>[esc(g.e.name),g.g.toFixed(0),g.e.H.toFixed(0),g.m.toFixed(0),g.n,(100*g.e.cov).toFixed(0)+'%'])):'<p>Needs scored streets and one verified cooling point.</p>';
+ if(tab===5){const by=['high','medium','low'].map(k=>{const v=E.filter(e=>S.field[e.id]===k&&e.H!==null).map(e=>e.H);return[k,v.length,v.length?q(v,.5).toFixed(0):'No data']});
+  h+=`<button id="run">Run 30-trip benchmark</button><div id="out"></div><p>Field agreement</p>${tbl(['Observed shade','Segments','Median proxy'],by)}<p>Weights</p>${Object.keys(S.w).map(k=>`${k} <input type="range" data-w="${k}" max="100" step="5" value="${S.w[k]}"> ${S.w[k]}<br>`).join('')}<button id="backup">Export backup</button><br>Import backup <input type="file" id="restore">`}
+ P.innerHTML=h;const on=(id,f,ev='onclick')=>{const x=$(id);if(x)x[ev]=f};
+ on('load',load);on('rad',ev=>{S.r=+ev.target.value;save()},'onchange');on('mode',ev=>mode=ev.target.value,'onchange');on('layer',ev=>{layer=ev.target.value;draw()},'onchange');
+ on('demo',ev=>{S.demo=ev.target.checked;save();score(S.w);draw()},'onchange');on('tif',ev=>tif([...ev.target.files]),'onchange');
+ on('reset',()=>{ends=[];draw()});on('gps',()=>map.locate({setView:true}));
+ for(const k of['alpha','delta'])on(k,ev=>{S[k]=+ev.target.value;save();draw()},'onchange');
+ on('find',async()=>{try{const a=`(around:${S.r},${S.lat},${S.lon})`;cands=(await overpass(`(nwr${a}[amenity~"drinking_water|shelter"];nwr${a}[leisure=park];);out center;`)).map(x=>[x.lat??x.center.lat,x.lon??x.center.lon]);draw()}catch(e){say(e.message)}});
+ on('run',bench);on('backup',()=>download('heatshield-backup.json',JSON.stringify(S)));
+ on('restore',async ev=>{try{Object.assign(S,JSON.parse(await ev.target.files[0].text()));save();build();draw()}catch(e){say('Not a backup file')}},'onchange')}
+async function tif(files){try{for(const f of files){const k=['lst','ndvi','builtup'].find(x=>f.name.toLowerCase().startsWith(x));if(!k)continue;const img=await(await GeoTIFF.fromArrayBuffer(await f.arrayBuffer())).getImage(),[x0,y0,x1,y1]=img.getBoundingBox(),W=img.getWidth(),H=img.getHeight(),d=(await img.readRasters())[0],key=k==='builtup'?'built':k;
+ E.forEach(e=>{const v=[.2,.5,.8].map(f=>{const p=e.pts[Math.round(f*(e.pts.length-1))],x=Math.floor((p[1]-x0)/(x1-x0)*W),y=Math.floor((y1-p[0])/(y1-y0)*H);return x>=0&&x<W&&y>=0&&y<H?d[y*W+x]:NaN}).filter(n=>Number.isFinite(n)&&n!==-9999);(S.sat[e.id]??={})[key]=v.length?v.reduce((a,b)=>a+b)/v.length:null})}
+ save();score(S.w);draw();say('Satellite data added')}catch(e){say('Could not read that file')}}
+document.addEventListener('click',ev=>{const d=ev.target.dataset||{};if(d.t!==undefined){tab=+d.t;draw()}else if(d.del!==undefined){S.points.splice(+d.del,1);save();draw()}});
+document.addEventListener('change',ev=>{const k=ev.target.dataset?.w;if(k){S.w[k]=+ev.target.value;save();score(S.w);draw()}});
+map.on('click',ev=>{const p=[ev.latlng.lat,ev.latlng.lng];if(tab===2){if(ends.length>1)ends=[];ends.push(p);draw()}
+ if(tab===3){const name=prompt('Place name (cancel unless public and checked by you)');if(!name)return;S.points.push({lat:p[0],lon:p[1],name,fac:prompt('Facilities (shade, water, seats)')||'',hours:prompt('Opening conditions')||'',date:new Date().toLocaleDateString('en-CA'),ok:true});save();draw()}});
+map.on('locationfound',ev=>{ends=[[ev.latlng.lat,ev.latlng.lng]];draw()});map.on('locationerror',()=>say('Location not available'));
+build();draw();say(E.length?E.length+' segments':'Tap "Load streets here"');
+</script></body></html>
